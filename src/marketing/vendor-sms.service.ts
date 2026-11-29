@@ -38,6 +38,47 @@ export class VendorSmsService {
     return url.replace(/\/$/, '');
   }
 
+  /**
+   * Ask the gateway about this login's phone.
+   * NOTE: `/3rdparty/v1/health` is public on this gateway — it answers 200 even
+   * for a wrong username/password — so it must NOT be used to check
+   * credentials. `/3rdparty/v1/devices` needs valid credentials (401 otherwise)
+   * and returns the phone's last check-in time.
+   */
+  private async probe(
+    login: string,
+    password: string,
+    timeoutMs: number,
+  ): Promise<
+    | { kind: 'ok'; lastSeen: Date | null }
+    | { kind: 'bad-login' }
+    | { kind: 'unreachable'; detail: string }
+  > {
+    const auth = Buffer.from(`${login}:${password}`).toString('base64');
+    let res: Response;
+    try {
+      res = await fetch(`${this.gatewayUrl()}/api/3rdparty/v1/devices`, {
+        headers: { Authorization: `Basic ${auth}` },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      return { kind: 'unreachable', detail: (err as Error).message };
+    }
+    if (res.status === 401 || res.status === 403) return { kind: 'bad-login' };
+    if (!res.ok) {
+      // 502/530 etc. = our server or the Cloudflare tunnel is down
+      return { kind: 'unreachable', detail: `gateway answered ${res.status}` };
+    }
+    const devices = (await res.json().catch(() => [])) as {
+      lastSeen?: string;
+    }[];
+    const seen = devices
+      .map((d) => (d.lastSeen ? new Date(d.lastSeen) : null))
+      .filter((d): d is Date => !!d && !isNaN(d.getTime()))
+      .sort((a, b) => b.getTime() - a.getTime());
+    return { kind: 'ok', lastSeen: seen[0] ?? null };
+  }
+
   private async ownedOrg(orgId: string, userId: string) {
     const org = await this.prisma.organization.findUnique({
       where: { id: orgId },
@@ -69,34 +110,47 @@ export class VendorSmsService {
       };
     }
 
-    // Probe the gateway so the UI can distinguish "set up but phone is off"
-    // from "working" — the former silently stops SMS and is the most common
-    // real-world failure.
-    let online = false;
-    try {
-      const password = this.crypto.decrypt(org.smsGatewayPassword);
-      const auth = Buffer.from(
-        `${org.smsGatewayLogin}:${password}`,
-      ).toString('base64');
-      const res = await fetch(`${this.gatewayUrl()}/api/3rdparty/v1/health`, {
-        headers: { Authorization: `Basic ${auth}` },
-        signal: AbortSignal.timeout(10_000),
-      });
-      online = res.ok;
-    } catch (err) {
-      this.logger.warn(
-        `Gateway health probe failed for org ${orgId}: ${(err as Error).message}`,
-      );
-    }
-
-    return {
+    // Distinguish the three real-world failures so the vendor knows what to do:
+    // our server down / login no longer valid / phone app asleep.
+    const password = this.crypto.decrypt(org.smsGatewayPassword);
+    const p = await this.probe(org.smsGatewayLogin, password, 10_000);
+    const base = {
       connected: true,
       phone: org.smsGatewayPhone,
       linkedAt: org.smsGatewayLinkedAt,
-      online,
-      message: online
+    };
+    if (p.kind === 'unreachable') {
+      this.logger.warn(`Gateway unreachable for org ${orgId}: ${p.detail}`);
+      return {
+        ...base,
+        online: false,
+        problem: 'server',
+        lastSeen: null,
+        message:
+          'Our SMS server is not reachable right now. This is on our side, not your phone — please try again in a few minutes.',
+      };
+    }
+    if (p.kind === 'bad-login') {
+      return {
+        ...base,
+        online: false,
+        problem: 'login',
+        lastSeen: null,
+        message:
+          'The username/password saved here no longer work (the app was probably re-registered). Disconnect and connect again with the new details from the app.',
+      };
+    }
+    // Phone checks in at least every few minutes while the service runs.
+    const fresh =
+      !!p.lastSeen && Date.now() - p.lastSeen.getTime() < 20 * 60 * 1000;
+    return {
+      ...base,
+      online: fresh,
+      problem: fresh ? null : 'phone',
+      lastSeen: p.lastSeen,
+      message: fresh
         ? 'Phone connected and reachable.'
-        : 'Phone is linked but not responding — make sure the app is running and the phone has network.',
+        : 'Your phone has not checked in recently — open the SMS Gateway app, make sure the service is running and the phone has internet.',
     };
   }
 
@@ -118,25 +172,16 @@ export class VendorSmsService {
       throw new BadRequestException('Username and password are required');
     }
 
-    const auth = Buffer.from(`${login.trim()}:${password.trim()}`).toString(
-      'base64',
-    );
-    let ok = false;
-    try {
-      const res = await fetch(`${this.gatewayUrl()}/api/3rdparty/v1/health`, {
-        headers: { Authorization: `Basic ${auth}` },
-        signal: AbortSignal.timeout(15_000),
-      });
-      ok = res.ok;
-    } catch (err) {
+    const p = await this.probe(login.trim(), password.trim(), 15_000);
+    if (p.kind === 'unreachable') {
+      this.logger.warn(`Gateway unreachable on connect (org ${orgId}): ${p.detail}`);
       throw new BadRequestException(
-        `Could not reach the SMS gateway: ${(err as Error).message}`,
+        'Our SMS server is not reachable right now (this is on our side, not your phone). Please try again in a few minutes.',
       );
     }
-
-    if (!ok) {
+    if (p.kind === 'bad-login') {
       throw new BadRequestException(
-        'Those credentials were rejected by the gateway. Copy the username and password exactly as shown in the app.',
+        'That username or password is not right. Copy them exactly as the app shows them under "Cloud server" (they are case-sensitive).',
       );
     }
 
