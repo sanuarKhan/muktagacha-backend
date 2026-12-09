@@ -252,6 +252,8 @@ model Organization {
   serviceRequests    ServiceRequest[]
   shopReviews        ShopReview[]
   bookingSlots       BookingSlot[]
+  courierAccounts    CourierAccount[]
+  shipments          Shipment[]
 
   @@index([ownerUserId])
   @@index([area, ward, vertical])
@@ -439,9 +441,15 @@ model Order {
   deliveryLatitude  Decimal? @db.Decimal(10, 7)
   deliveryLongitude Decimal? @db.Decimal(10, 7)
 
+  // How this order travels: a local rider (riderId above) or a national
+  // courier (Steadfast / Pathao / RedX) - see the Shipment model. Defaults
+  // to LOCAL_RIDER so every existing order keeps its current meaning.
+  deliveryMethod DeliveryMethod @default(LOCAL_RIDER)
+
   items OrderItem[]
   fraudFlags FraudFlag[]
   shopReview ShopReview?
+  shipments  Shipment[]
 
   @@index([buyerId])
   @@index([recipientId])
@@ -1157,4 +1165,121 @@ model PasswordResetCode {
   @@index([userId])
   @@index([expiresAt])
   @@map("password_reset_codes")
+}
+
+// ---------------------------------------------------------------------------
+// Nationwide courier delivery (Steadfast / Pathao / RedX)
+// ---------------------------------------------------------------------------
+// A shop connects its OWN courier merchant account (so parcels, charges and
+// COD payouts are between the shop and the courier - Muktagacha never holds
+// that money). Optionally the platform's own account (env vars) is used as a
+// fallback. See src/couriers and muktagacha-docs/couriers/research.md.
+
+enum CourierProvider {
+  STEADFAST
+  PATHAO
+  REDX
+}
+
+enum DeliveryMethod {
+  LOCAL_RIDER
+  COURIER
+}
+
+// Our own normalised shipment state. Each courier has its own status words;
+// adapters map them onto this list (raw value kept in Shipment.rawStatus).
+enum ShipmentStatus {
+  PENDING
+  PICKED_UP
+  IN_TRANSIT
+  OUT_FOR_DELIVERY
+  ON_HOLD
+  DELIVERED
+  PARTIAL_DELIVERED
+  RETURNING
+  RETURNED
+  CANCELLED
+  UNKNOWN
+}
+
+model CourierAccount {
+  id             String          @id @default(uuid())
+  organizationId String
+  organization   Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  provider       CourierProvider
+
+  // JSON of the provider's credentials (api key/secret, client id/secret +
+  // login, token...) encrypted with SecretCryptoService (AES-256-GCM).
+  // Never returned to the client - only keyHint (last 4 chars) is shown.
+  credentialsEnc String  @db.Text
+  keyHint        String?
+  // Pathao store id / RedX pickup store id parcels are collected from.
+  defaultStoreId String?
+  isActive       Boolean @default(true)
+
+  // Cached OAuth token (Pathao), encrypted. Saves a login per request.
+  tokenEnc       String?   @db.Text
+  tokenExpiresAt DateTime?
+
+  // Random token the shop pastes into the courier's webhook settings, so a
+  // status callback can be matched to (and only update) this shop's parcels.
+  webhookToken String @unique
+
+  lastTestedAt    DateTime?
+  lastTestOk      Boolean?
+  lastTestMessage String?
+
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+  shipments Shipment[]
+
+  @@unique([organizationId, provider])
+  @@map("courier_accounts")
+}
+
+model Shipment {
+  id               String          @id @default(uuid())
+  orderId          String
+  order            Order           @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  organizationId   String
+  organization     Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  provider         CourierProvider
+  // SHOP = the shop's own courier account, PLATFORM = env fallback account.
+  credentialSource String          @default("SHOP")
+  courierAccountId String?
+  courierAccount   CourierAccount? @relation(fields: [courierAccountId], references: [id], onDelete: SetNull)
+
+  // Our reference sent to the courier (invoice / merchant_order_id). Unique
+  // so a double-click can never book two parcels for the same attempt.
+  invoice       String  @unique
+  consignmentId String?
+  trackingCode  String?
+
+  status     ShipmentStatus @default(PENDING)
+  rawStatus  String?
+  codAmount  Decimal        @db.Decimal(12, 2)
+  deliveryCharge Decimal?   @db.Decimal(10, 2)
+
+  recipientName    String
+  recipientPhone   String
+  recipientAddress String  @db.Text
+  weightKg         Decimal? @db.Decimal(6, 2)
+  note             String?  @db.Text
+  // Provider-specific extras: Pathao city/zone/area ids, RedX area, etc.
+  meta             Json?
+  // Status history: [{ at, rawStatus, status, source, message }]
+  events           Json     @default("[]")
+
+  createdById  String?
+  lastSyncedAt DateTime?
+  lastEventAt  DateTime?
+  deliveredAt  DateTime?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([provider, consignmentId])
+  @@index([orderId])
+  @@index([organizationId, createdAt])
+  @@index([status])
+  @@map("shipments")
 }

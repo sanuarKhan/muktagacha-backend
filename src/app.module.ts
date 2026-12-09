@@ -20,6 +20,7 @@ import { ServiceRequestsModule } from './service-requests/service-requests.modul
 import { ReviewsModule } from './reviews/reviews.module.js';
 import { WalletsModule } from './wallets/wallets.module.js';
 import { BookingsModule } from './bookings/bookings.module.js';
+import { CouriersModule } from './couriers/couriers.module.js';
 
 @Module({
   imports: [
@@ -42,6 +43,7 @@ import { BookingsModule } from './bookings/bookings.module.js';
     ReviewsModule,
     WalletsModule,
     BookingsModule,
+    CouriersModule,
   ],
   controllers: [AppController],
   providers: [AppService],

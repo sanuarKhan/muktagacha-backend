@@ -12,6 +12,22 @@ import {
 } from './dto/order.dto.js';
 import { ORG_WITH_OWNER_SELECT } from '../organizations/public-org.select.js';
 
+// Latest courier parcel for an order - only fields safe for buyer AND
+// vendor views (no courier account ids, no raw payloads).
+const SHIPMENT_SUMMARY = {
+  orderBy: { createdAt: 'desc' as const },
+  take: 1,
+  select: {
+    id: true,
+    provider: true,
+    consignmentId: true,
+    trackingCode: true,
+    status: true,
+    codAmount: true,
+    createdAt: true,
+  },
+};
+
 const SAFE_BUYER_SELECT = {
   id: true,
   phone: true,
@@ -253,6 +269,7 @@ export class OrdersService {
         items: { include: { product: true, variant: true } },
         organization: { select: ORG_WITH_OWNER_SELECT },
         recipient: { select: SAFE_BUYER_SELECT },
+        shipments: SHIPMENT_SUMMARY,
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -289,6 +306,7 @@ export class OrdersService {
         items: { include: { product: true, variant: true } },
         buyer: { select: SAFE_BUYER_SELECT },
         recipient: { select: SAFE_BUYER_SELECT },
+        shipments: SHIPMENT_SUMMARY,
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -307,6 +325,7 @@ export class OrdersService {
         recipient: { select: SAFE_BUYER_SELECT },
         organization: { select: ORG_WITH_OWNER_SELECT },
         rider: { select: { fullName: true, phone: true } },
+        shipments: SHIPMENT_SUMMARY,
       },
     });
     if (!order) throw new NotFoundException('Order not found');
@@ -453,6 +472,7 @@ export class OrdersService {
         buyer: { select: SAFE_BUYER_SELECT },
         organization: { select: ORG_WITH_OWNER_SELECT },
         items: { include: { product: true, variant: true } },
+        shipments: SHIPMENT_SUMMARY,
       },
     });
 
